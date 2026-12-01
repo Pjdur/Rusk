@@ -1,2 +1,6 @@
 /target
 *.rusk
+*.exe
+*.pdb
+*.rs
+!src/main.rs

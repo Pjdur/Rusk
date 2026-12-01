@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::process::Command;
 
 // --- 1. Lexer ---
 
@@ -475,7 +477,376 @@ impl Parser {
     }
 }
 
-// --- 4. Evaluator (Enforcing Rust-like Immutability & Scoping) ---
+// --- 4. Semantic Analyzer (Pre-Codegen Validation) ---
+
+struct Analyzer<'a> {
+    functions: &'a HashMap<String, FnDef>,
+    scopes: Vec<HashMap<String, bool>>, // name -> mutable
+}
+
+impl<'a> Analyzer<'a> {
+    fn new(functions: &'a HashMap<String, FnDef>) -> Self {
+        Self {
+            functions,
+            scopes: vec![HashMap::new()],
+        }
+    }
+
+    fn check_program(&mut self, program: &Program) -> Result<(), String> {
+        for (name, fn_def) in &program.functions {
+            if name == "print" {
+                return Err("cannot shadow built-in function `print`".into());
+            }
+            self.scopes.push(HashMap::new());
+            for param in &fn_def.params {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(param.clone(), false);
+                }
+            }
+            let res = self.check_block(&fn_def.body);
+            self.scopes.pop();
+            res?;
+        }
+
+        self.check_block(&program.main_block)
+    }
+
+    fn check_block(&mut self, block: &Block) -> Result<(), String> {
+        self.scopes.push(HashMap::new());
+        for stmt in &block.stmts {
+            if let Err(e) = self.check_stmt(stmt) {
+                self.scopes.pop();
+                return Err(e);
+            }
+        }
+        if let Some(tail) = &block.tail {
+            if let Err(e) = self.check_expr(tail) {
+                self.scopes.pop();
+                return Err(e);
+            }
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable,
+                value,
+            } => {
+                self.check_expr(value)?;
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), *mutable);
+                }
+                Ok(())
+            }
+            Stmt::Assign { name, value } => {
+                self.check_expr(value)?;
+                for scope in self.scopes.iter().rev() {
+                    if let Some(&mutable) = scope.get(name) {
+                        if !mutable {
+                            return Err(format!(
+                                "cannot assign twice to immutable variable `{name}`"
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
+                Err(format!("cannot find value `{name}` in this scope"))
+            }
+            Stmt::While { cond, body } => {
+                self.check_expr(cond)?;
+                self.check_block(body)
+            }
+            Stmt::Expr(expr) => self.check_expr(expr),
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Int(_) => Ok(()),
+            Expr::Ident(name) => {
+                for scope in self.scopes.iter().rev() {
+                    if scope.contains_key(name) {
+                        return Ok(());
+                    }
+                }
+                Err(format!("cannot find value `{name}` in this scope"))
+            }
+            Expr::Block(block) => self.check_block(block),
+            Expr::Binary { left, right, .. } => {
+                self.check_expr(left)?;
+                self.check_expr(right)
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                self.check_expr(cond)?;
+                self.check_block(then_block)?;
+                if let Some(eb) = else_block {
+                    self.check_block(eb)?;
+                }
+                Ok(())
+            }
+            Expr::Call { callee, args } => {
+                for arg in args {
+                    self.check_expr(arg)?;
+                }
+                if callee == "print" {
+                    return Ok(());
+                }
+                let fn_def = self
+                    .functions
+                    .get(callee)
+                    .ok_or_else(|| format!("cannot find function `{callee}`"))?;
+                if fn_def.params.len() != args.len() {
+                    return Err(format!(
+                        "function `{callee}` takes {} arguments but {} were supplied",
+                        fn_def.params.len(),
+                        args.len()
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+// --- 5. Rust Code Generator (Transpiler Backend) ---
+
+struct RustEmitter {
+    out: String,
+    indent: usize,
+}
+
+impl RustEmitter {
+    fn new() -> Self {
+        Self {
+            out: String::new(),
+            indent: 0,
+        }
+    }
+
+    fn write_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+    }
+
+    fn line(&mut self, s: &str) {
+        self.write_indent();
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    fn emit_program(&mut self, prog: &Program) {
+        self.line("// Generated by Rusk compiler");
+        self.line("#![allow(unused_variables, dead_code, unused_mut, unused_parens)]");
+        self.line("");
+
+        for (name, fn_def) in &prog.functions {
+            let params: Vec<String> = fn_def
+                .params
+                .iter()
+                .map(|p| format!("{p}: i64"))
+                .collect();
+            self.line(&format!("fn {name}({}) -> i64 {{", params.join(", ")));
+            self.indent += 1;
+            self.emit_block_body(&fn_def.body, false);
+            self.indent -= 1;
+            self.line("}");
+            self.line("");
+        }
+
+        self.line("fn main() {");
+        self.indent += 1;
+        self.line("let _rusk_exit: i64 = {");
+        self.indent += 1;
+        self.emit_block_body(&prog.main_block, false);
+        self.indent -= 1;
+        self.line("};");
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    fn emit_block(&mut self, block: &Block, unit_tail: bool, trailing_semi: bool) {
+        self.out.push_str("{\n");
+        self.indent += 1;
+        self.emit_block_body(block, unit_tail);
+        self.indent -= 1;
+        self.write_indent();
+        if trailing_semi {
+            self.out.push_str("};\n");
+        } else {
+            self.out.push('}');
+        }
+    }
+
+    fn emit_block_body(&mut self, block: &Block, unit_tail: bool) {
+        for stmt in &block.stmts {
+            self.emit_stmt(stmt);
+        }
+        if let Some(tail) = &block.tail {
+            self.write_indent();
+            self.emit_expr(tail);
+            if unit_tail {
+                self.out.push_str(";\n");
+            } else {
+                self.out.push('\n');
+            }
+        } else if !unit_tail {
+            self.line("0");
+        }
+    }
+
+    fn emit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let {
+                name,
+                mutable,
+                value,
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                self.write_indent();
+                self.out.push_str(&format!("let {mut_kw}{name}: i64 = "));
+                self.emit_expr(value);
+                self.out.push_str(";\n");
+            }
+            Stmt::Assign { name, value } => {
+                self.write_indent();
+                self.out.push_str(&format!("{name} = "));
+                self.emit_expr(value);
+                self.out.push_str(";\n");
+            }
+            Stmt::While { cond, body } => {
+                self.write_indent();
+                self.out.push_str("while (");
+                self.emit_expr(cond);
+                self.out.push_str(") != 0 ");
+                self.emit_block(body, true, true);
+            }
+            Stmt::Expr(expr) => {
+                self.write_indent();
+                self.emit_expr(expr);
+                self.out.push_str(";\n");
+            }
+        }
+    }
+
+    fn emit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Int(n) => self.out.push_str(&n.to_string()),
+            Expr::Ident(name) => self.out.push_str(name),
+            Expr::Block(block) => {
+                self.emit_block(block, false, false);
+            }
+            Expr::Binary { left, op, right } => {
+                let op_str = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Eq => "==",
+                    BinOp::NotEq => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Gt => ">",
+                    BinOp::LtEq => "<=",
+                    BinOp::GtEq => ">=",
+                };
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq
+                ) {
+                    self.out.push_str("i64::from(");
+                    self.emit_expr(left);
+                    self.out.push_str(&format!(" {op_str} "));
+                    self.emit_expr(right);
+                    self.out.push(')');
+                } else {
+                    self.emit_expr(left);
+                    self.out.push_str(&format!(" {op_str} "));
+                    self.emit_expr(right);
+                }
+            }
+            Expr::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                self.out.push_str("if (");
+                self.emit_expr(cond);
+                self.out.push_str(") != 0 ");
+                self.emit_block(then_block, false, false);
+                self.out.push_str(" else ");
+                if let Some(eb) = else_block {
+                    self.emit_block(eb, false, false);
+                } else {
+                    self.out.push_str("{ 0 }");
+                }
+            }
+            Expr::Call { callee, args } => {
+                if callee == "print" {
+                    self.out.push_str("{ ");
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str("print!(\" \"); ");
+                        }
+                        self.out.push_str("print!(\"{}\", ");
+                        self.emit_expr(arg);
+                        self.out.push_str("); ");
+                    }
+                    self.out.push_str("println!(); 0 }");
+                    return;
+                }
+
+                self.out.push_str(&format!("{callee}("));
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.emit_expr(arg);
+                }
+                self.out.push(')');
+            }
+        }
+    }
+}
+
+fn compile_to_rust(rusk_src: &str) -> Result<String, String> {
+    let tokens = tokenize(rusk_src)?;
+    let program = Parser::new(tokens).parse_program()?;
+    Analyzer::new(&program.functions).check_program(&program)?;
+
+    let mut emitter = RustEmitter::new();
+    emitter.emit_program(&program);
+    Ok(emitter.out)
+}
+
+fn compile_to_exe(rusk_src: &str, out_exe: &str) -> Result<(), String> {
+    let rust_code = compile_to_rust(rusk_src)?;
+    let rs_path = Path::new(out_exe).with_extension("rs");
+    fs::write(&rs_path, rust_code)
+        .map_err(|e| format!("failed to write {}: {e}", rs_path.display()))?;
+
+    let status = Command::new("rustc")
+        .arg(&rs_path)
+        .arg("-O")
+        .arg("-o")
+        .arg(out_exe)
+        .status()
+        .map_err(|e| format!("failed to run rustc: {e}"))?;
+
+    if !status.success() {
+        return Err("rustc failed to compile generated code".into());
+    }
+    Ok(())
+}
+
+// --- 6. Tree-Walking Interpreter (for `run` and REPL) ---
 
 #[derive(Clone)]
 struct Binding {
@@ -543,7 +914,7 @@ impl Interpreter {
         if let Some(tail) = &block.tail {
             res = self.eval_expr(tail)?;
         } else if !block.stmts.is_empty() {
-            res = 0; // trailing semicolon yields unit/0
+            res = 0;
         }
 
         self.pop_scope();
@@ -647,7 +1018,6 @@ impl Interpreter {
                     ));
                 }
 
-                // Isolate call frame so local variables don't leak across calls
                 let saved_scopes = std::mem::take(&mut self.scopes);
                 self.scopes = vec![HashMap::new()];
                 for (param, val) in fn_def.params.iter().zip(arg_vals) {
@@ -663,61 +1033,119 @@ impl Interpreter {
 
 fn run_source(src: &str) -> Result<i64, String> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens);
-    let program = parser.parse_program()?;
+    let program = Parser::new(tokens).parse_program()?;
+    Analyzer::new(&program.functions).check_program(&program)?;
     let mut interp = Interpreter::new(program.functions);
     interp.eval_block(&program.main_block)
 }
 
 fn main() {
     let mut args = env::args().skip(1);
-    if let Some(path) = args.next() {
-        let src = fs::read_to_string(&path).unwrap_or_else(|e| {
-            eprintln!("error reading `{path}`: {e}");
-            std::process::exit(1);
-        });
-        match run_source(&src) {
-            Ok(_) => {}
-            Err(e) => {
+    match args.next().as_deref() {
+        Some("build") => {
+            let input = args.next().unwrap_or_else(|| {
+                eprintln!("usage: rusk build <input.rusk> [output.exe]");
+                std::process::exit(1);
+            });
+            let default_out = if cfg!(windows) { "out.exe" } else { "out" };
+            let output = args.next().unwrap_or_else(|| default_out.to_string());
+
+            let src = fs::read_to_string(&input).unwrap_or_else(|e| {
+                eprintln!("error reading `{input}`: {e}");
+                std::process::exit(1);
+            });
+            if let Err(e) = compile_to_exe(&src, &output) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            println!("built {output}");
+        }
+        Some("emit") => {
+            let input = args.next().unwrap_or_else(|| {
+                eprintln!("usage: rusk emit <input.rusk> [output.rs]");
+                std::process::exit(1);
+            });
+            let src = fs::read_to_string(&input).unwrap_or_else(|e| {
+                eprintln!("error reading `{input}`: {e}");
+                std::process::exit(1);
+            });
+            match compile_to_rust(&src) {
+                Ok(rust_code) => {
+                    if let Some(out_rs) = args.next() {
+                        if let Err(e) = fs::write(&out_rs, rust_code) {
+                            eprintln!("error writing `{out_rs}`: {e}");
+                            std::process::exit(1);
+                        }
+                        println!("emitted {out_rs}");
+                    } else {
+                        print!("{rust_code}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("run") => {
+            let input = args.next().unwrap_or_else(|| {
+                eprintln!("usage: rusk run <input.rusk>");
+                std::process::exit(1);
+            });
+            let src = fs::read_to_string(&input).unwrap_or_else(|e| {
+                eprintln!("error reading `{input}`: {e}");
+                std::process::exit(1);
+            });
+            if let Err(e) = run_source(&src) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
         }
-    } else {
-        println!("Rusk REPL (type expressions or `let` statements, Ctrl+D to exit)");
-        let stdin = io::stdin();
-        let mut stdout = io::stdout();
-        let mut interp = Interpreter::new(HashMap::new());
-
-        loop {
-            print!("rusk> ");
-            let _ = stdout.flush();
-            let mut line = String::new();
-            if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
-                break;
+        Some(path) => {
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error reading `{path}`: {e}");
+                std::process::exit(1);
+            });
+            if let Err(e) = run_source(&src) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
             }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let res = tokenize(trimmed)
-                .and_then(|toks| Parser::new(toks).parse_program())
-                .and_then(|prog| {
-                    interp.functions.extend(prog.functions);
-                    // Evaluate in current persistent scope
-                    let mut out = 0;
-                    for stmt in &prog.main_block.stmts {
-                        out = interp.eval_stmt(stmt)?;
-                    }
-                    if let Some(tail) = &prog.main_block.tail {
-                        out = interp.eval_expr(tail)?;
-                    }
-                    Ok(out)
-                });
+        }
+        None => {
+            println!("Rusk REPL (type expressions or `let` statements, Ctrl+D to exit)");
+            let stdin = io::stdin();
+            let mut stdout = io::stdout();
+            let mut interp = Interpreter::new(HashMap::new());
 
-            match res {
-                Ok(val) => println!("= {val}"),
-                Err(e) => eprintln!("error: {e}"),
+            loop {
+                print!("rusk> ");
+                let _ = stdout.flush();
+                let mut line = String::new();
+                if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let res = tokenize(trimmed)
+                    .and_then(|toks| Parser::new(toks).parse_program())
+                    .and_then(|prog| {
+                        interp.functions.extend(prog.functions);
+                        let mut out = 0;
+                        for stmt in &prog.main_block.stmts {
+                            out = interp.eval_stmt(stmt)?;
+                        }
+                        if let Some(tail) = &prog.main_block.tail {
+                            out = interp.eval_expr(tail)?;
+                        }
+                        Ok(out)
+                    });
+
+                match res {
+                    Ok(val) => println!("= {val}"),
+                    Err(e) => eprintln!("error: {e}"),
+                }
             }
         }
     }
